@@ -1,0 +1,15 @@
+[project]
+name = "stackoverflow-weekly"
+version = "0.2.0"
+description = "Weekly top Stack Overflow questions in README.md"
+requires-python = ">=3.12"
+dependencies = ["requests>=2.32"]
+
+[dependency-groups]
+dev = ["ruff>=0.14", "ty>=0.0.1a20", "types-requests"]
+
+[tool.uv]
+package = false
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]

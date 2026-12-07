@@ -1,110 +1,89 @@
-# -*- coding: utf-8 -*-
-"""Python script that calls stackoverflow's API."""
-import datetime
+"""Rewrite README.md with last week's top Stack Overflow questions per tag.
+
+README.md holds marker pairs such as `<!-- python starts -->...<!-- python ends -->`;
+everything between a pair is replaced, the rest of the file is left alone.
+"""
+
+import html
 import re
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, Tuple, Union
+from typing import Any
 
 import requests
 
-URL = "https://api.stackexchange.com/2.2/questions"
-DATE = datetime.datetime.utcnow().date()
-ROOT = Path(__file__).resolve().parent
-JSON = Dict[str, Any]
-Params = Dict[str, Union[str, int]]
-Timestamps = Tuple[int, int]
+API_URL = "https://api.stackexchange.com/2.3/questions"
+TAGS = ("sql", "python", "r")
+QUESTIONS_PER_TAG = 5
+README = Path(__file__).resolve().parent / "README.md"
 
 
-def get_epochs(date: datetime.date, offset_days: int = 1) -> Timestamps:
-    """Get epoch dates for the start and end of the date."""
-    offset_date = date - datetime.timedelta(days=offset_days)
-    start = datetime.datetime(
-        year=offset_date.year,
-        month=offset_date.month,
-        day=offset_date.day,
-        hour=0,
-        minute=0,
-        second=0,
-    )
-    end = datetime.datetime(
-        year=date.year, month=date.month, day=date.day, hour=23, minute=59, second=59
-    )
+def last_week(today: date) -> tuple[int, int]:
+    """Unix timestamps for the 7 full days before `today` (UTC)."""
+    end = datetime.combine(today, time.min, tzinfo=UTC)
+    start = end - timedelta(days=7)
     return int(start.timestamp()), int(end.timestamp())
 
 
-def fetch_questions(
-    start: int,
-    end: int,
-    tags: str,
-    site: str = "stackoverflow",
-    votes_threshold: int = 1,
-) -> JSON:
-    """Fetch questions from stack exchange API.
+def fetch_top_questions(
+    tag: str, start: int, end: int, limit: int = QUESTIONS_PER_TAG
+) -> list[dict[str, Any]]:
+    """The highest-voted questions with `tag` created between start and end.
 
-
-    Parameters
-    ----------
-    start, end : int, epoch timestamps
-        Correspond to fromdate and todate API params and are inclusive
-    tags : str, tag(s) to look for
-        might take up to 5 tags using AND operator : "pandas;numpy"
-    site : str
-        stackexchange site to fetch questions from, defaults to 'stackoverflow'
-    votes_threshold : int
-        min number of votes a question should have, defaults to 1
+    Downvoted questions are left out (`min` filters on the sort field, the score).
     """
-    params: Params = {
+    params: dict[str, str | int] = {
+        "site": "stackoverflow",
+        "tagged": tag,
         "fromdate": start,
         "todate": end,
-        "order": "desc",
         "sort": "votes",
-        "min": votes_threshold,
-        "tagged": tags,
-        "site": site,
+        "order": "desc",
+        "min": 0,
+        "pagesize": limit,
     }
-    response = requests.get(URL, params=params)
+    response = requests.get(API_URL, params=params, timeout=30)
     response.raise_for_status()
-    data: JSON = response.json()
-    return data
+    return response.json()["items"]
 
 
-def format_item(item: JSON) -> str:
-    """Format entry."""
-    title = re.sub(r"[^\w\s]", "", item["title"])
-    return f"* [{title}]({item['link']}) - {item['score']} votes"
+def format_question(question: dict[str, Any]) -> str:
+    """One markdown list item: '* [Title](link) - 3 votes'."""
+    # The API returns HTML-escaped titles ('doesn&#39;t'); brackets would
+    # break the markdown link.
+    title = html.unescape(question["title"])
+    title = title.replace("[", r"\[").replace("]", r"\]")
+    score = question["score"]
+    votes = "vote" if abs(score) == 1 else "votes"
+    return f"* [{title}]({question['link']}) - {score} {votes}"
 
 
-def build_column(data: JSON, limit: int = 5) -> str:
-    """Build an unordered markdown list from a list of entries."""
-    return "\n".join(map(format_item, data["items"][:limit]))
+def replace_section(readme: str, marker: str, content: str) -> str:
+    """Replace what sits between `<!-- marker starts -->` and `<!-- marker ends -->`."""
+    start, end = f"<!-- {marker} starts -->", f"<!-- {marker} ends -->"
+    pattern = re.compile(re.escape(start) + ".*?" + re.escape(end), re.DOTALL)
+    if not pattern.search(readme):
+        raise ValueError(f"README.md has no '{start}' ... '{end}' section")
+    # A function as replacement, so backslashes in titles are not read as
+    # regex escapes.
+    return pattern.sub(lambda _: start + content + end, readme)
 
 
-def replace_chunk(
-    content: str,
-    chunk: str,
-    tags: str,
-    inline: bool = True,
-) -> str:
-    """Replace chunks of README.md"""
-    pattern = re.compile(
-        rf"<!-- {tags} starts -->.*<!-- {tags} ends -->",
-        re.DOTALL,
-    )
-    if not inline:
-        chunk = f"\n{chunk}\n"
-    chunk = rf"<!-- {tags} starts -->{chunk}<!-- {tags} ends -->"
-    return pattern.sub(chunk, content)
+def build_readme(readme: str, today: date) -> str:
+    """Return the README with the date and every tag section refreshed."""
+    start, end = last_week(today)
+    readme = replace_section(readme, "date", today.isoformat())
+    for tag in TAGS:
+        questions = fetch_top_questions(tag, start, end)
+        lines = [format_question(q) for q in questions] or ["*No questions.*"]
+        readme = replace_section(readme, tag, "\n" + "\n".join(lines) + "\n")
+    return readme
+
+
+def main() -> None:
+    readme = README.read_text(encoding="utf-8")
+    README.write_text(build_readme(readme, datetime.now(UTC).date()), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    readme = ROOT / "README.md"
-    readme_contents = readme.read_text(encoding="utf-8")
-    rewritten_readme = replace_chunk(readme_contents, DATE.strftime("%Y-%m-%d"), "date")
-
-    for tag in ["fastapi", "pandas", "rust"]:
-        start_ts, end_ts = get_epochs(DATE)
-        questions = fetch_questions(start_ts, end_ts, tag)
-        formatted_column = build_column(questions)
-        rewritten_readme = replace_chunk(rewritten_readme, formatted_column, tag, inline=False)
-        with readme.open("w", encoding="utf-8") as output:
-            output.write(rewritten_readme)
+    main()
